@@ -1,14 +1,12 @@
 
 #pragma once
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <new>
 #include <stdexcept>
 #include <type_traits>
-#include "logger.hpp"
 #include "util.hpp"
-
-inline static Logger logger;
 
 template <typename T>
 class ObjectPool {

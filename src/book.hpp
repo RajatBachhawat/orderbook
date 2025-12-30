@@ -1,9 +1,8 @@
 #pragma once
-#include <bitset>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <format>
 #include <functional>
 #include <map>
 #include <memory>
@@ -13,13 +12,10 @@
 #include <vector>
 #include <cassert>
 #include <iostream>
-#include <set>
 #include <sparsehash/dense_hash_map>
 #include <boost/container/flat_set.hpp>
 #include "object_pool.hpp"
 #include "flat_hash_map.hpp"
-#include "logger.hpp"
-
 /*
 TODO:
 1. Iterator for OrderList
@@ -57,6 +53,9 @@ struct PriceSide {
         const auto side = get_side();
         // assert(side == other.get_side());
         return ((side == Side::BUY && get_price() < other.get_price()) || (side == Side::SELL && get_price() > other.get_price())); 
+    }
+    bool operator==(const PriceSide& other) const noexcept {
+        return priceSide == other.priceSide;
     }
 };
 
@@ -210,7 +209,7 @@ public:
         for(auto& level : *impl()) {
             std::stringstream ss;
             ss << level;
-            logger.log_debug(ss.str());
+            std::cout << ss.str() << "\n";
         }
     }
     size_t num_levels() {
@@ -229,10 +228,13 @@ enum class LEVEL_CONTAINER_IMPLS : uint8_t {
     STD_MAP,
     HASHMAP_WITH_SORTED_SET,
     HASHMAP_WITH_REVERSE_SORTED_SET,
+    HASHMAP_WITH_REVERSE_SORTED_VECTOR,
     HASHMAP_WITH_SORTED_LIST,
     ARRAY_WITH_DPR,
     LAST_LEVEL_CONTAINER_IMPL
 };
+
+static constexpr auto currentLevelContainerImplType = LEVEL_CONTAINER_IMPLS::HASHMAP_WITH_REVERSE_SORTED_VECTOR;
 
 template<LEVEL_CONTAINER_IMPLS LevelContainerImplType> 
 class LevelContainerImpl : public LevelContainer<LevelContainerImpl<LevelContainerImplType>> {};
@@ -435,6 +437,77 @@ private:
 };
 
 template<>
+class LevelContainerImpl<LEVEL_CONTAINER_IMPLS::HASHMAP_WITH_REVERSE_SORTED_VECTOR> : public LevelContainer<LevelContainerImpl<LEVEL_CONTAINER_IMPLS::HASHMAP_WITH_REVERSE_SORTED_VECTOR>> {
+public:
+    using Alctr = std::allocator_traits<PoolAllocator<Level>>;
+    using SetType = std::vector<PriceSide>;
+    using HashMapType = ska::flat_hash_map<Price, Level*>;
+    // using HashMapType = google::dense_hash_map<Price, Level*>;
+
+    class iterator {
+        using base_iter = SetType::reverse_iterator;
+        base_iter it;
+        HashMapType* m;
+
+    public:
+        using iterator_category = std::bidirectional_iterator_tag;
+        using value_type        = Level;
+        using difference_type   = std::ptrdiff_t;
+        using pointer           = Level*;
+        using reference         = Level&;
+
+        iterator() = default;
+        explicit iterator(base_iter b, HashMapType* hm) : it(b), m(hm) {}
+
+        reference operator*() const { return *(*m)[it->get_price()]; }
+        pointer   operator->() const { return (*m)[it->get_price()]; }
+
+        iterator& operator++() { ++it; return *this; }
+        iterator operator++(int) { auto tmp = *this; ++it; return tmp; }
+        iterator& operator--() { --it; return *this; }
+        iterator operator--(int) { auto tmp = *this; --it; return tmp; }
+
+        bool operator==(const iterator& other) const { return it == other.it; }
+        bool operator!=(const iterator& other) const { return it != other.it; }
+    };
+    LevelContainerImpl() = default;
+    [[nodiscard]] auto* get_level(PriceSide priceSide) {
+        const auto price= priceSide.get_price();        
+        const auto [levelsItr, inserted] = _levels.insert({price, nullptr});
+        if(inserted) {
+            Level* newLevel = Alctr::allocate(_levelAllocator, 1);
+            Alctr::construct(_levelAllocator, newLevel, priceSide);
+            levelsItr->second = newLevel;
+            auto posForInsertion = std::lower_bound(_sortedPrices.begin(), _sortedPrices.end(), priceSide, std::greater<>());
+            _sortedPrices.insert(posForInsertion, priceSide);
+        }
+        return levelsItr->second;
+    }
+    void remove_level(PriceSide priceSide) {
+        const auto price= priceSide.get_price();
+        auto levelsItr = _levels.find(price);
+        Alctr::destroy(_levelAllocator, levelsItr->second);
+        Alctr::deallocate(_levelAllocator, levelsItr->second, 1);
+        _levels.erase(levelsItr);
+        auto posForErasure = std::find(_sortedPrices.begin(), _sortedPrices.end(), priceSide);
+        _sortedPrices.erase(posForErasure);
+    }
+    const auto& get_levels() {
+        return _levels;
+    }
+    auto* get_top_level() {
+        return &(*begin());
+    }
+    iterator begin() { return iterator{_sortedPrices.rbegin(), &_levels}; }
+    iterator end() { return iterator{_sortedPrices.rend(), &_levels}; }
+
+private:
+    PoolAllocator<Level> _levelAllocator;
+    HashMapType _levels;
+    SetType _sortedPrices;
+};
+
+template<>
 class LevelContainerImpl<LEVEL_CONTAINER_IMPLS::HASHMAP_WITH_SORTED_LIST> : public LevelContainer<LevelContainerImpl<LEVEL_CONTAINER_IMPLS::HASHMAP_WITH_SORTED_LIST>> {
 public:
     struct LevelNode {
@@ -602,7 +675,7 @@ struct ModifyMsgProperties {
     constexpr ModifyMsgProperties(bool isPriceSameQtyDecrease_, bool isNewQtyDeltaQty_, bool isOrderIdChanged_ = false) : isPriceSameQtyDecrease(isPriceSameQtyDecrease_), isNewQtyDeltaQty(isNewQtyDeltaQty_), isOrderIdChanged(isOrderIdChanged_) {}
 };
 
-template<typename Allocator = std::allocator<OrderNode>, LEVEL_CONTAINER_IMPLS LevelContainerImplType = LEVEL_CONTAINER_IMPLS::HASHMAP_WITH_REVERSE_SORTED_SET>
+template<typename Allocator = std::allocator<OrderNode>, auto LevelContainerImplType = LEVEL_CONTAINER_IMPLS::HASHMAP_WITH_REVERSE_SORTED_SET>
 class OrderBook {
 public:
     using OrderMapType = ska::flat_hash_map<OrderId, OrderNode*>;
@@ -753,7 +826,7 @@ public:
     }
 private:
     uint16_t _id = 0;
-    OrderBook<PoolAllocator<OrderNode>, LEVEL_CONTAINER_IMPLS::HASHMAP_WITH_REVERSE_SORTED_SET> _orderBook;
+    OrderBook<PoolAllocator<OrderNode>, currentLevelContainerImplType> _orderBook;
 };
 
 Instrument& get_inst(uint16_t stockLocate) {

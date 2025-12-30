@@ -2,7 +2,7 @@
 
 ## Build
 
-`g++ main2.cpp itch_reader.cpp -std=c++20 -I/opt/homebrew/include`
+`g++ main.cpp itch_reader.cpp -std=c++20 -I/opt/homebrew/include`
 
 ## Run
 

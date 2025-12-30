@@ -1,169 +1,130 @@
-#include "book.hpp"
-#include <chrono>
-#include <random>
 #include <iostream>
+#include <chrono>
+#include "book.hpp"
+#include "itch_reader.hpp"
+#include "nasdaq_connector.hpp"
 
-int main() {
-    static constexpr ModifyMsgProperties modifyProps = ModifyMsgProperties{false, false};
-    // Instrument inst1{"neha"};
-    // Side side = Side::BUY;
-    // Price price = 10000;
-    // Quantity qty = 50;
-    // auto& book = inst1.get_book();
-    // book.add_order(1, price + 1, qty , Side::SELL);
-    // book.add_order(2, price + 6, qty +5 , Side::SELL);
-    // std::cout << "added 1 and 2\n";
-    // book.print();
-    // book.add_order(3, price*10, qty*10 , Side::SELL);
-    // logger.log_debug(std::format("top ask: {}", *book.get_top_ask_level()));
-    // std::cout << "added 3\n";
-    // book.print();
-    // book.modify_orderb(2,price*10,qty*10);
-    // std::cout << "modified 2\n";
-    // book.print();
-    // book.cancel_order(3);
-    // std::cout << "canceled 3\n";
-    // book.print();
-    // book.cancel_order(2);
-    // std::cout << "canceled 2\n";
-    // book.print();
-    // book.cancel_order(1);
-    // std::cout << "canceled 1\n";
-    // book.print();
+#define BENCH 1
 
-    // book.add_order(4,price,qty,Side::SELL);
-    // book.add_order(5,price,qty,Side::SELL);
-    // book.print();
-    using Clock = std::chrono::high_resolution_clock;
-    using namespace std::chrono;
-
-    constexpr int WARMUP = 1'000'000;   // warmup iterations
-    constexpr int N      = 10'000'000;  // measured iterations
-
-    Instrument inst{"BENCH"};
-    auto& book = inst.get_book();
-
-    std::mt19937_64 rng{std::random_device{}()};
-    std::uniform_int_distribution<int> op_dist(0, 2);   // 0=add,1=cancel,2=modify
-    std::uniform_int_distribution<int> qty_dist(1, 1000);
-    std::uniform_int_distribution<int> price_dist(10, 10'000);
-
-    std::vector<OrderId> active_orders;
-    active_orders.reserve(WARMUP + N);
-    OrderId next_order_id = 1;
-
-    // -----------------------
-    // Warm-up loop
-    // -----------------------
-    for (int i = 0; i < WARMUP; ++i) {
-        int op;
-        if (active_orders.empty()) {
-            op = 0;
-        } else {
-            op = op_dist(rng);
-        }
-
-        if (op == 0) { // add
-            auto price = price_dist(rng);
-            auto qty   = qty_dist(rng);
-            book.add_order(next_order_id++, price, qty, Side::BUY);
-            active_orders.push_back(next_order_id-1);
-
-        } else if (op == 1) { // cancel
-            size_t idx = rng() % active_orders.size();
-            auto id = active_orders[idx];
-            book.cancel_order(id);
-            active_orders[idx] = active_orders.back();
-            active_orders.pop_back();
-
-        } else { // modify
-            size_t idx = rng() % active_orders.size();
-            auto id = active_orders[idx];
-            OrderNode* ord = book.get_order(id);
-            if (!ord) continue;
-            Price newPrice = (rng() & 1) ? price_dist(rng) : ord->price;
-            Quantity newQty = (rng() & 1) ? qty_dist(rng) : ord->qty;
-            book.modify_order<modifyProps>(id, newPrice, newQty);
-        }
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::cout << "Usage: " << argv[0] << " itch_filename [snapshot_timestamp...]" << std::endl;
+        std::cout << "\n" << "where" << '\n'
+            << "\t" << "itch_filename: a NasdaqTotalViewITCH file in BinaryFILE format" << '\n'
+            << "\t" << "snapshot_timestamp: time, in nanoseconds since midnight, at which to print a snapshot of the order book"
+            << std::endl;
+        return EXIT_FAILURE;
     }
 
-    // -----------------------
-    // Measurement loop
-    // -----------------------
-    std::vector<long long> add_times, cancel_times, modify_times;
-    add_times.reserve(N/3);
-    cancel_times.reserve(N/3);
-    modify_times.reserve(N/3);
+    char const * itchFilename = argv[1];
+#if BENCH
+    std::cout << "Processing " << itchFilename << std::endl;
+#endif
 
-    auto t0 = Clock::now();
+#if !BENCH
+    // store timestamp args in order
+    std::vector<ITCH::Timestamp_t> timestamps;
+    for (int i = 2; i < argc; ++i) {
+        timestamps.push_back(ITCH::Parser::strToTimestamp(argv[i]));
+    }
+    sort(timestamps.begin(),
+            timestamps.end(),
+            [](ITCH::Timestamp_t a, ITCH::Timestamp_t b) { return b < a; });
+#endif
 
-    for (int i = 0; i < N; ++i) {
-        int op;
-        if (active_orders.empty()) {
-            op = 0;
-        } else {
-            op = op_dist(rng);
+    ITCH::Reader reader(itchFilename, 16384);
+    // boost::object_pool<OrderBook> booksmem;
+    // google::dense_hash_map<uint16_t, OrderBook*> books;
+    // books.set_empty_key(0);
+    // books.set_deleted_key(-1);
+    char const * messageData;
+
+#if BENCH
+    using std::chrono::high_resolution_clock;
+    using std::chrono::duration_cast;
+    using std::chrono::duration;
+    using std::chrono::milliseconds;
+    long long messageCount = 0;
+    auto t1 = high_resolution_clock::now();
+#endif
+
+    while((messageData = reader.nextMessage())) {
+#if !BENCH
+        ITCH::Timestamp_t messageTimestamp = ITCH::Parser::getDataTimestamp(messageData);
+        if (!timestamps.empty()) {
+            ITCH::Timestamp_t nextCaptureTimestamp = timestamps.back();
+            if (messageTimestamp > nextCaptureTimestamp) [[unlikely]] {
+                std::string snapshotFilename;
+                snapshotFilename.append(itchFilename);
+                snapshotFilename.append(std::to_string(nextCaptureTimestamp));
+                snapshotFilename.append(".csv");
+                std::ofstream os(snapshotFilename.c_str());
+                for(uint16_t stockLocate = 1; stockLocate < std::numeric_limits<uint16_t>::max(); ++stockLocate) {
+                    auto& inst = get_inst(stockLocate);
+                    auto& book = inst.get_book();
+                    book.print();
+                }
+                timestamps.pop_back();
+            }
         }
+#endif
 
-        if (op == 0) { // add
-            auto price = price_dist(rng);
-            auto qty   = qty_dist(rng);
-            auto id    = next_order_id++;
-
-            auto t1 = Clock::now();
-            book.add_order(id, price, qty, Side::BUY);
-            auto t2 = Clock::now();
-
-            add_times.push_back(duration_cast<nanoseconds>(t2 - t1).count());
-            active_orders.push_back(id);
-
-        } else if (op == 1) { // cancel
-            size_t idx = rng() % active_orders.size();
-            auto id = active_orders[idx];
-
-            auto t1 = Clock::now();
-            book.cancel_order(id);
-            auto t2 = Clock::now();
-
-            cancel_times.push_back(duration_cast<nanoseconds>(t2 - t1).count());
-
-            active_orders[idx] = active_orders.back();
-            active_orders.pop_back();
-
-        } else { // modify
-            size_t idx = rng() % active_orders.size();
-            auto id = active_orders[idx];
-
-            OrderNode* ord = book.get_order(id);
-            if (!ord) continue;
-
-            Price newPrice  = (rng() & 1) ? price_dist(rng) : ord->price;
-            Quantity newQty = (rng() & 1) ? qty_dist(rng)   : ord->qty;
-
-            auto t1 = Clock::now();
-            book.modify_order<modifyProps>(id, newPrice, newQty);
-            auto t2 = Clock::now();
-
-            modify_times.push_back(duration_cast<nanoseconds>(t2 - t1).count());
-        }
+        ITCH::MessageType_t messageType = ITCH::Parser::getDataMessageType(messageData);
+        switch (messageType) {
+            [[likely]] case ITCH::AddOrderMessageType: {
+                ITCH::AddOrderMessage m = ITCH::Parser::createAddOrderMessage(messageData);
+                // std::cout << "Add Order: " << m.orderReferenceNumber << " " << m.price << " " << m.shares << " " << (m.buySellIndicator == ITCH::Side::BUY ? "BUY" : "SELL") << "\n";
+                handleAddOrderMessage(m);
+                break;
+            }
+            [[unlikely]] case ITCH::AddOrderMPIDAttributionMessageType: {
+                ITCH::AddOrderMPIDAttributionMessage m = ITCH::Parser::createAddOrderMPIDAttributionMessage(messageData);
+                // std::cout << "Add Order (MPID): " << m.orderReferenceNumber << " " << m.price << " " << m.shares << " " << (m.buySellIndicator == ITCH::Side::BUY ? "BUY" : "SELL") << "\n";
+                handleAddOrderMPIDAttributionMessage(m);
+                break;
+            }
+            case ITCH::OrderExecutedMessageType: {
+                ITCH::OrderExecutedMessage m = ITCH::Parser::createOrderExecutedMessage(messageData);
+                // std::cout << "Order Executed: " << m.orderReferenceNumber << " " << m.executedShares << "\n";
+                handleOrderExecutedMessage(m);
+                break;
+            }
+            case ITCH::OrderExecutedWithPriceMessageType: {
+                ITCH::OrderExecutedWithPriceMessage m = ITCH::Parser::createOrderExecutedWithPriceMessage(messageData);
+                // std::cout << "Order Executed (with price): " << m.orderReferenceNumber << " " << m.executedShares << " " << m.executionPrice << "\n";
+                handleOrderExecutedWithPriceMessage(m);
+                break;
+            }
+            case ITCH::OrderCancelMessageType: {
+                ITCH::OrderCancelMessage m = ITCH::Parser::createOrderCancelMessage(messageData);
+                // std::cout << "Order Cancel: " << m.orderReferenceNumber << " " << m.cancelledShares << "\n";
+                handleOrderCancelMessage(m);
+                break;
+            }
+            [[likely]] case ITCH::OrderDeleteMessageType: {
+                ITCH::OrderDeleteMessage m = ITCH::Parser::createOrderDeleteMessage(messageData);
+                // std::cout << "Order Delete: " << m.orderReferenceNumber << "\n";
+                handleOrderDeleteMessage(m);
+                break;
+            }
+            case ITCH::OrderReplaceMessageType: {
+                ITCH::OrderReplaceMessage m = ITCH::Parser::createOrderReplaceMessage(messageData);
+                // std::cout << "Order Replace: " << m.originalOrderReferenceNumber << " -> " << m.newOrderReferenceNumber << "\n";
+                handleOrderReplaceMessage(m);
+                break;
+            }
+            default: {
+                break;
+            }
+        };
+#if BENCH
+    ++messageCount;
+#endif
     }
 
-    auto t1 = Clock::now();
-    auto total_ns = duration_cast<nanoseconds>(t1 - t0).count();
-
-    auto median = [](std::vector<long long>& v) -> long long {
-        if (v.empty()) return 0;
-        std::nth_element(v.begin(), v.begin() + v.size()/2, v.end());
-        return v[v.size()/2];
-    };
-
-    std::cout << "Benchmark complete:\n";
-    std::cout << " Adds    : " << add_times.size()
-              << " median " << median(add_times) << " ns\n";
-    std::cout << " Cancels : " << cancel_times.size()
-              << " median " << median(cancel_times) << " ns\n";
-    std::cout << " Modifies: " << modify_times.size()
-              << " median " << median(modify_times) << " ns\n";
-    std::cout << " Total time: " << total_ns/1e6 << " ms\n";
-   
+#if BENCH
+    auto t2 = high_resolution_clock::now();
+    std::cout << "processed " << messageCount << " messages (" << reader.getTotalBytesRead()  << " bytes) in " << duration_cast<milliseconds>(t2 - t1).count() << " milliseconds" << std::endl;
+     std::cout<<totalCancelled<<" "<<totalExecuted<<" "<<totalSizeReduced<<" "<<totalLevelAdds<<" "<<totalLevelRemoves<<"\n";
+#endif
 }
